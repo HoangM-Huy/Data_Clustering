@@ -1,0 +1,5 @@
+Tiền xử lý,Năng lượng thành phần 1 (%),Năng lượng 3 thành phần đầu (%)
+L2 thô,99.67,100.0
+Z-score + L2,35.81,66.16
+Chia std (không trừ mean) + L2,97.79,99.02
+Min-Max + L2,82.63,93.07
