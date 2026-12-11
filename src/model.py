@@ -1,5 +1,10 @@
 """SSRSC (Xu et al., arXiv:1807.09930), cai dat tu mo ta trong bai bao."""
+from __future__ import annotations
+
 import numpy as np
+from scipy.linalg import eigh
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from sklearn.cluster import KMeans
 
 
@@ -86,26 +91,107 @@ def ssr_admm(
     return C, Z, history
 
 
-def spectral_clustering(A: np.ndarray, n_clusters: int, seed: int = 0) -> np.ndarray:
-    """Phan cum pho chuan hoa (Ng-Jordan-Weiss) tren ma tran tuong dong A.
+def _njw_kmeans(A: np.ndarray, n_clusters: int, seed: int) -> np.ndarray:
+    """Phan cum pho Ng-Jordan-Weiss: top-k vector rieng cua D^-1/2 A D^-1/2, chuan hoa hang, KMeans.
 
     Args:
-        A (np.ndarray): Ma tran tuong dong doi xung, khong am kich thuoc (N, N).
+        A (np.ndarray): Ma tran tuong dong doi xung, khong am (n, n).
+        n_clusters (int): So cum, phai nho hon hoac bang n.
+        seed (int): Hat giong cho KMeans.
+
+    Returns:
+        np.ndarray: Nhan cum kich thuoc (n,).
+    """
+    n = A.shape[0]
+    k = min(n_clusters, n)
+    d = 1.0 / np.sqrt(np.maximum(A.sum(axis=1), 0.0) + 1e-12)
+    M = d[:, None] * A * d[None, :]
+    M = (M + M.T) / 2.0
+    _, vecs = eigh(M, subset_by_index=[n - k, n - 1])
+    V = vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12)
+    return KMeans(n_clusters=k, n_init=20, random_state=seed).fit_predict(V)
+
+
+def spectral_clustering(
+    A: np.ndarray,
+    n_clusters: int,
+    seed: int = 0,
+    min_comp_size: int = 0,
+    comp_thr: float = 1e-3,
+) -> np.ndarray:
+    """Phan cum pho (NJW) tren ma tran tuong dong A, co tuy chon loai cac thanh phan lien thong nho.
+
+    Cac mau ngoai lai (anh qua toi/do bong) thuong tao thanh thanh phan lien thong rieng gom
+    1-4 mau. Moi thanh phan nhu vay sinh ra mot tri rieng bang 1, lam top-k vector rieng bi
+    "chiem" va cho ra mot cum khong lo cung vai cum 1-4 phan tu. Khi min_comp_size > 0, cac
+    thanh phan co kich thuoc nho hon nguong bi tach ra truoc khi phan cum, sau do moi mau
+    ngoai lai duoc gan vao cum co tong tuong dong lon nhat voi no (neu bang 0 thi gan vao cum
+    lon nhat). Day la buoc hau xu ly cua nhom, KHONG co trong bai bao.
+
+    Args:
+        A (np.ndarray): Ma tran tuong dong khong am kich thuoc (N, N).
         n_clusters (int): So cum muc tieu.
         seed (int): Hat giong ngau nhien co dinh cho KMeans.
+        min_comp_size (int): Thanh phan lien thong nho hon gia tri nay bi coi la ngoai lai.
+            Dat 0 de tat chuc nang nay (hanh vi mac dinh).
+        comp_thr (float): Nguong (tuong doi so voi max(A)) de xac dinh canh khi tim thanh phan.
 
     Returns:
         np.ndarray: Mang nhan cum du doan kich thuoc (N,).
     """
     A = np.asarray(A, dtype=np.float64)
     A = (A + A.T) / 2.0
-    d = 1.0 / np.sqrt(np.maximum(A.sum(axis=1), 0.0) + 1e-12)
-    M = d[:, None] * A * d[None, :]
-    M = (M + M.T) / 2.0
-    _, vecs = np.linalg.eigh(M)
-    V = vecs[:, -n_clusters:]
-    V = V / (np.linalg.norm(V, axis=1, keepdims=True) + 1e-12)
-    return KMeans(n_clusters=n_clusters, n_init=20, random_state=seed).fit_predict(V)
+    N = A.shape[0]
+    keep = np.ones(N, dtype=bool)
+    if min_comp_size > 0:
+        _, comp = connected_components(csr_matrix(A > comp_thr * A.max()), directed=False)
+        keep = np.bincount(comp)[comp] >= min_comp_size
+        if keep.sum() < n_clusters:
+            keep[:] = True
+
+    idx = np.flatnonzero(keep)
+    labels = np.full(N, -1, dtype=int)
+    labels[idx] = _njw_kmeans(A[np.ix_(idx, idx)], n_clusters, seed)
+
+    out = np.flatnonzero(~keep)
+    if out.size:
+        S = np.stack(
+            [A[np.ix_(out, idx[labels[idx] == k])].sum(axis=1) for k in range(n_clusters)],
+            axis=1,
+        )
+        fallback = np.bincount(labels[idx], minlength=n_clusters).argmax()
+        pred = S.argmax(axis=1)
+        pred[S.max(axis=1) <= 0] = fallback
+        labels[out] = pred
+    return labels
+
+
+def cluster_from_coeff(
+    Z: np.ndarray,
+    n_clusters: int,
+    seed: int = 0,
+    zero_diag: bool = False,
+    min_comp_size: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Dung ma tran tuong dong A = (Z + Z^T)/2 (Eq. 19) va phan cum pho.
+
+    Tach rieng khoi ADMM de nhieu bien the hau xu ly dung chung mot nghiem Z.
+
+    Args:
+        Z (np.ndarray): Ma tran he so khong am kich thuoc (N, N).
+        n_clusters (int): So cum.
+        seed (int): Hat giong cho KMeans.
+        zero_diag (bool): Neu True, dua duong cheo cua A ve 0 (khong anh huong toi buoc ADMM).
+        min_comp_size (int): Xem spectral_clustering.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: (nhan du doan (N,), ma tran tuong dong A (N, N)).
+    """
+    A = (Z + Z.T) / 2.0
+    if zero_diag:
+        A = A.copy()
+        np.fill_diagonal(A, 0.0)
+    return spectral_clustering(A, n_clusters, seed=seed, min_comp_size=min_comp_size), A
 
 
 def ssrsc(
@@ -113,6 +199,7 @@ def ssrsc(
     n_clusters: int,
     seed: int = 0,
     zero_diag: bool = False,
+    min_comp_size: int = 0,
     return_details: bool = False,
     **params,
 ):
@@ -122,7 +209,8 @@ def ssrsc(
         X (np.ndarray): Ma tran du lieu kich thuoc (D, N), moi cot la mot mau.
         n_clusters (int): So cum can phan chia.
         seed (int): Hat giong ngau nhien cho buoc phan cum pho.
-        zero_diag (bool): Neu True, dua duong cheo chinh cua A ve 0 (dung cho ablation study).
+        zero_diag (bool): Neu True, dua duong cheo chinh cua A ve 0 truoc khi phan cum pho.
+        min_comp_size (int): Loai cac thanh phan lien thong nho hon gia tri nay (0 = tat).
         return_details (bool): Neu True, tra them ma tran tuong dong A va lich su hoi tu.
         **params: Cac sieu tham so truyen cho ssr_admm (s, lam, rho, K, tol).
 
@@ -130,10 +218,9 @@ def ssrsc(
         np.ndarray | tuple: Nhan du doan (N,), hoac (labels, A, history) neu return_details=True.
     """
     _, Z, history = ssr_admm(X, **params)
-    A = (Z + Z.T) / 2.0
-    if zero_diag:
-        np.fill_diagonal(A, 0.0)
-    labels = spectral_clustering(A, n_clusters, seed=seed)
+    labels, A = cluster_from_coeff(
+        Z, n_clusters, seed=seed, zero_diag=zero_diag, min_comp_size=min_comp_size
+    )
     if return_details:
         return labels, A, history
     return labels

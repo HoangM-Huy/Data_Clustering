@@ -1,4 +1,6 @@
 """Cac do do danh gia phan cum."""
+from __future__ import annotations
+
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from sklearn.metrics import (

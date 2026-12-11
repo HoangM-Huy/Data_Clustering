@@ -1,12 +1,16 @@
 """Nap, tai tu dong, tien xu ly du lieu, tinh do lech va ghi log W&B."""
+from __future__ import annotations
+
 import hashlib
 import os
 import random
+import sys
 import urllib.request
+from itertools import combinations
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-import wandb
 from scipy.io import loadmat
 from sklearn.datasets import (
     fetch_olivetti_faces,
@@ -14,6 +18,11 @@ from sklearn.datasets import (
     load_digits,
     load_wine,
 )
+
+try:
+    import wandb
+except ImportError:  # cho phep chay notebook khi chua cai wandb
+    wandb = None
 
 
 def set_seed(seed: int = 0) -> None:
@@ -33,6 +42,47 @@ def _sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(8192), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def setup_wandb(env_path: str | Path = ".env") -> bool:
+    """Nap WANDB_API_KEY tu file .env (hoac Colab Secrets) va dang nhap Weights & Biases.
+
+    Args:
+        env_path (str | Path): Duong dan toi file .env chua bien WANDB_API_KEY.
+
+    Returns:
+        bool: True neu dang nhap W&B thanh cong, False neu chuyen sang che do disabled.
+    """
+    if wandb is None:
+        return False
+    env_file = Path(env_path)
+    if env_file.is_file():
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, value)
+
+    api_key = os.environ.get("WANDB_API_KEY", "").strip()
+
+    if not api_key and "google.colab" in sys.modules:
+        try:
+            from google.colab import userdata
+            api_key = (userdata.get("WANDB_API_KEY") or "").strip()
+        except Exception:
+            api_key = ""
+
+    if api_key:
+        os.environ["WANDB_API_KEY"] = api_key
+        wandb.login(key=api_key, relogin=True)
+        return True
+
+    os.environ["WANDB_MODE"] = "disabled"
+    return False
 
 
 def ensure_file(path: str, url: str | None = None, expected_sha256: str | None = None) -> str:
@@ -86,19 +136,30 @@ def load_yaleb(
     return X, y
 
 
-def load_orl(data_home: str = "data") -> tuple[np.ndarray, np.ndarray]:
-    """Nap tap khuon mat ORL / AT&T (40 nguoi x 10 anh, 64x64) tu scikit-learn.
+def load_orl(
+    data_home: str = "data", size: int = 32
+) -> tuple[np.ndarray, np.ndarray]:
+    """Nap tap khuon mat ORL / AT&T (40 nguoi x 10 anh) tu scikit-learn va thu nho anh.
+
+    scikit-learn cung cap anh 64x64; bai bao dung anh 32x32. Anh duoc thu nho bang trung binh
+    khoi (average pooling) khi size la uoc cua 64.
 
     Args:
         data_home (str): Thu muc luu cache du lieu.
+        size (int): Canh anh sau khi thu nho (64 de giu nguyen, 32 de khop bai bao).
 
     Returns:
-        tuple[np.ndarray, np.ndarray]: Ma tran X (4096, 400) va nhan y (400,).
+        tuple[np.ndarray, np.ndarray]: Ma tran X (size*size, 400) va nhan y (400,).
     """
     dataset = fetch_olivetti_faces(data_home=data_home, shuffle=False, download_if_missing=True)
-    X = dataset.data.T.astype(np.float64)
-    y = dataset.target.astype(int)
-    return X, y
+    imgs = dataset.images.astype(np.float64)  # (400, 64, 64)
+    if size != imgs.shape[1]:
+        f = imgs.shape[1] // size
+        if imgs.shape[1] % size != 0:
+            raise ValueError(f"size={size} khong chia het {imgs.shape[1]}.")
+        imgs = imgs.reshape(len(imgs), size, f, size, f).mean(axis=(2, 4))
+    X = imgs.reshape(len(imgs), -1).T
+    return X, dataset.target.astype(int)
 
 
 def load_openml_subset(
@@ -158,7 +219,7 @@ def load_tabular_dataset(name: str = "digits") -> tuple[np.ndarray, np.ndarray]:
 def sample_subjects(
     X: np.ndarray, y: np.ndarray, n_subjects: int, seed: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Lay ngau nhien n_subjects lop tu tap du lieu (dung cho tach n=2,3,5,8,10 cua Yale B).
+    """Lay ngau nhien n_subjects lop tu tap du lieu.
 
     Args:
         X (np.ndarray): Ma tran du lieu (D, N).
@@ -170,11 +231,42 @@ def sample_subjects(
         tuple[np.ndarray, np.ndarray]: Ma tran con X_sub va nhan y_sub da danh lai tu 0.
     """
     rng = np.random.default_rng(seed)
-    unique_cls = np.unique(y)
-    chosen_cls = rng.choice(unique_cls, size=n_subjects, replace=False)
-    mask = np.isin(y, chosen_cls)
+    chosen_cls = rng.choice(np.unique(y), size=n_subjects, replace=False)
+    return subset_by_labels(X, y, chosen_cls)
+
+
+def subset_by_labels(
+    X: np.ndarray, y: np.ndarray, labels: tuple[int, ...] | np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lay cac mau thuoc tap lop cho truoc, danh lai nhan tu 0.
+
+    Args:
+        X (np.ndarray): Ma tran du lieu (D, N).
+        y (np.ndarray): Mang nhan (N,).
+        labels (Sequence[int]): Cac lop can giu.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: Ma tran con X_sub (D, M) va nhan y_sub (M,) tu 0.
+    """
+    mask = np.isin(y, np.asarray(labels))
     _, y_remapped = np.unique(y[mask], return_inverse=True)
     return X[:, mask], y_remapped
+
+
+def yaleb_subsets(n: int) -> list[tuple[int, ...]]:
+    """Liet ke moi tap con n nguoi theo giao thuc SSC cho Extended Yale B.
+
+    38 nguoi chia thanh 4 nhom lien tiep (1-10, 11-20, 21-30, 31-38); moi tap con la mot to hop
+    n nguoi nam trong cung mot nhom. So tap con: n=2: 163, n=3: 416, n=5: 812, n=8: 136, n=10: 3.
+
+    Args:
+        n (int): So nguoi trong moi tap con.
+
+    Returns:
+        list[tuple[int, ...]]: Danh sach cac tap chi so nguoi (tu 0).
+    """
+    groups = [range(0, 10), range(10, 20), range(20, 30), range(30, 38)]
+    return [c for g in groups for c in combinations(g, n)]
 
 
 def preprocess(
@@ -237,8 +329,10 @@ def log_wandb_run(
         group (str | None): Ten nhom run (vi du 'main_yaleb', 'ablation', 'new_dataset').
 
     Returns:
-        str: URL cong khai cua run tren Weights & Biases.
+        str: URL cong khai cua run, hoac chuoi rong neu W&B khong kha dung.
     """
+    if wandb is None:
+        return ""
     run = wandb.init(project=project, name=run_name, config=config, group=group, reinit=True)
     try:
         run.log(metrics)
