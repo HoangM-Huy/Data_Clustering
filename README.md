@@ -28,3 +28,10 @@ inv_woodbury = t * np.eye(X.shape[1]) - (t**2) * (X.T @ np.linalg.solve(np.eye(X
 inv_direct = np.linalg.inv(X.T @ X + (rho / 2.0) * np.eye(X.shape[1]))
 print('Sai lech Woodbury vs Direct:', np.max(np.abs(inv_woodbury - inv_direct)))
 "
+
+# WANDB groups
+
+main_yaleb
+main_orl
+ablation_study
+new_dataset
